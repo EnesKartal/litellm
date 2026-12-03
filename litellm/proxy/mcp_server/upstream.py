@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
+from itertools import chain
 from typing import Final
 
 import httpx2
 from fastapi import HTTPException
 
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_NPM_CACHE_DIR, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.mcp_client.client import MCPClient, MCPSigV4Auth
 from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
+from litellm.proxy.auth import jwt as proxy_jwt
+from litellm.proxy.auth.core import proxy_settings
 from litellm.proxy.mcp_server.legacy_callbacks import ElicitationCallback, SamplingCallback
 from litellm.proxy.mcp_server.mcp_debug import record_auth_resolution
 from litellm.proxy.mcp_server.oauth2_token_cache import resolve_mcp_auth, resolved_token_header
@@ -94,6 +99,46 @@ def to_server_spec_fail_closed(server: MCPServer) -> ServerSpec | None:
     return spec
 
 
+def _claim_words(value: object) -> tuple[str, ...]:
+    match value:
+        case str():
+            return tuple(value.split())
+        case list():
+            return tuple(word for word in value if isinstance(word, str))
+        case _:
+            return ()
+
+
+def _granted_scopes(claims: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(chain.from_iterable(_claim_words(claims.get(claim)) for claim in ("scope", "scp", "roles")))
+
+
+async def _forwarded_token_error(server: MCPServer, credential: str | None) -> CredError | None:
+    if not (server.is_client_forwarded_token and (server.accepted_audiences or server.required_scopes)):
+        return None
+    scheme, _, token = (credential or "").partition(" ")
+    verified: Final = (
+        await proxy_jwt.verify_assertion(proxy_settings(), token, server.accepted_audiences, ("exp",))
+        if scheme.lower() == "bearer" and token
+        else proxy_jwt.AssertionRejection(reason="no bearer token")
+    )
+    if isinstance(verified, proxy_jwt.AssertionRejection):
+        verbose_proxy_logger.info("MCP server %s refused a forwarded token: %s", server.server_id, verified.reason)
+        return CredError.of_unauthorized("invalid_token", www_authenticate='Bearer error="invalid_token"')
+    if frozenset(server.required_scopes) <= _granted_scopes(verified):
+        return None
+    verbose_proxy_logger.info("MCP server %s refused a forwarded token without its required scopes", server.server_id)
+    return CredError.of_unauthorized(
+        "insufficient_scope",
+        www_authenticate=f'Bearer error="insufficient_scope", scope="{" ".join(server.required_scopes)}"',
+    )
+
+
+async def check_forwarded_token(server: MCPServer, credential: str | None) -> None:
+    if refused := await _forwarded_token_error(server, credential):
+        raise_public(refused)
+
+
 async def resolve_upstream_auth(
     *,
     server: MCPServer,
@@ -110,6 +155,7 @@ async def resolve_upstream_auth(
     (authorization_code's browser-OAuth 401, token_exchange's RFC 9728 challenge) or maps any
     other ``CredError`` onto its public HTTP status; it never returns an error as a value.
     """
+    await check_forwarded_token(server, subject_token)
     match await resolve_credentials_with_source(provider, to_subject(user_api_key_auth, subject_token), spec):
         case Ok(credential):
             auth: Final = credential.auth
@@ -277,6 +323,7 @@ async def prepare_upstream_client(
             ),
             for_tool_listing=for_tool_listing,
         )
+    await check_forwarded_token(server, take_forwarded_authorization(extra_headers)[0])
     aws_auth: Final = (
         MCPSigV4Auth(
             aws_access_key_id=server.aws_access_key_id,

@@ -1,13 +1,19 @@
 import queue
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 import httpx2
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import HTTPException
 from mcp.server.context import ServerRequestContext
 from mcp.types import CallToolResult
 
+from litellm.models.mcp_server import LiteLLM_MCPServerTable
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.mcp_context import active_mcp_request_ctx_var
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 from litellm.proxy.mcp_server.outbound_credentials.resolver import UpstreamCredentialProvider
@@ -190,3 +196,218 @@ async def test_upstream_client_ignores_the_setting_where_the_call_already_lists_
     )
 
     assert client.skip_tool_output_validation is expected
+
+
+_ISSUER: Final = "https://login.example/tenant/v2.0"
+_AUDIENCE: Final = "api://billing-mcp"
+_SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_OTHER_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+class _IdpJwks:
+    async def get(self, url: str, params: object = None, headers: object = None) -> httpx.Response:
+        key: Final = jwt.algorithms.RSAAlgorithm.to_jwk(_SIGNING_KEY.public_key(), as_dict=True)
+        return httpx.Response(200, json={"keys": [{**key, "kid": "k1"}]}, request=httpx.Request("GET", url))
+
+
+@pytest.fixture
+def _idp(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("JWT_PUBLIC_KEY_URL", "https://login.example/keys")
+    monkeypatch.setenv("JWT_ISSUER", _ISSUER)
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _IdpJwks())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+
+
+def _bearer(token: str) -> str:
+    return f"Bearer {token}"
+
+
+_FUTURE: Final = 4_102_444_800
+_PAST: Final = 1_000_000_000
+
+
+def _token(claims: Mapping[str, object], key: rsa.RSAPrivateKey = _SIGNING_KEY) -> str:
+    defaults: Final = {"iss": _ISSUER, "aud": _AUDIENCE, "exp": _FUTURE, "sub": "agent-1"}
+    payload: Final = {name: value for name, value in {**defaults, **claims}.items() if value is not None}
+    return jwt.encode(payload, key, algorithm="RS256", headers={"kid": "k1"})
+
+
+_SERVER: Final = {"url": "https://upstream.example/mcp", "transport": "http", "auth_type": "true_passthrough"}
+
+
+async def _forward(credential: str | None, server_fields: Mapping[str, object]) -> str | None:
+    return await _forward_to(
+        MCPServer.model_validate({"server_id": "billing", "name": "billing", **_SERVER, **server_fields}), credential
+    )
+
+
+async def _forward_to(server: MCPServer, credential: str | None) -> str | None:
+    client: Final = await prepare_upstream_client(
+        server,
+        provider=UpstreamCredentialProvider(),
+        root_path="/mcp",
+        protocol_version="auto",
+        extra_headers=None if credential is None else {"Authorization": credential},
+    )
+    return (await client.prepare_request_auth()).headers.get("Authorization")
+
+
+_CHECKED: Final = {"accepted_audiences": [_AUDIENCE], "required_scopes": ["Billing.Read"]}
+_BYOK: Final = {**_CHECKED, "is_byok": True}
+_INVALID: Final = 'Bearer error="invalid_token"'
+_INSUFFICIENT: Final = 'Bearer error="insufficient_scope", scope="Billing.Read"'
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("credential", "server_fields"),
+    [
+        (_bearer("opaque-upstream-token"), {}),
+        (None, {}),
+        (_bearer(_token({"scp": "Billing.Read Billing.Write"})), _CHECKED),
+        (_bearer(_token({"roles": ["Billing.Read"]})), _CHECKED),
+        ("bearer " + _token({"scope": "Billing.Read"}), _CHECKED),
+        (_bearer(_token({"aud": ["other-app", _AUDIENCE]})), {"accepted_audiences": [_AUDIENCE]}),
+        (_bearer(_token({"scp": "Billing.Read"})), _BYOK),
+        (None, {**_CHECKED, "auth_type": "none"}),
+    ],
+    ids=[
+        "unchecked-opaque",
+        "unchecked-absent",
+        "scp",
+        "entra-app-roles",
+        "scope",
+        "one-of-many-audiences",
+        "byok",
+        "not-forwarding",
+    ],
+)
+async def test_a_token_meeting_the_server_claims_is_forwarded(
+    credential: str | None, server_fields: Mapping[str, object]
+) -> None:
+    assert await _forward(credential, server_fields) == credential
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("credential", "server_fields", "challenge"),
+    [
+        (None, _CHECKED, _INVALID),
+        (_bearer("opaque-upstream-token"), _CHECKED, _INVALID),
+        ("Basic " + _token({"scp": "Billing.Read"}), _CHECKED, _INVALID),
+        (_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), _CHECKED, _INVALID),
+        (_bearer(_token({"iss": "https://login.example/other", "scp": "Billing.Read"})), _CHECKED, _INVALID),
+        (_bearer(_token({"scp": "Billing.Read"}, _OTHER_KEY)), _CHECKED, _INVALID),
+        (_bearer(_token({"exp": _PAST, "scp": "Billing.Read"})), _CHECKED, _INVALID),
+        (_bearer(_token({"exp": None, "scp": "Billing.Read"})), _CHECKED, _INVALID),
+        (_bearer(_token({"scp": "Billing.Write"})), _CHECKED, _INSUFFICIENT),
+        (_bearer(_token({})), _CHECKED, _INSUFFICIENT),
+        (_bearer(_token({"scp": "Billing.Read"})), {"required_scopes": ["Billing.Read"]}, _INVALID),
+        (_bearer(_token({"aud": "api://other-mcp"})), {"accepted_audiences": [_AUDIENCE]}, _INVALID),
+        (_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), _BYOK, _INVALID),
+    ],
+    ids=[
+        "absent",
+        "opaque",
+        "other-scheme",
+        "other-audience",
+        "other-issuer",
+        "other-signer",
+        "expired",
+        "no-expiry",
+        "other-scope",
+        "no-scope",
+        "scopes-without-audiences",
+        "audiences-only",
+        "byok",
+    ],
+)
+async def test_a_token_missing_the_server_claims_is_refused(
+    credential: str | None, server_fields: Mapping[str, object], challenge: str
+) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await _forward(credential, server_fields)
+
+    assert (refused.value.status_code, refused.value.headers["WWW-Authenticate"]) == (401, challenge)
+
+
+_OPENAPI_SERVER: Final = {"server_id": "billing", "name": "billing", **_SERVER, **_BYOK, "spec_path": "https://x/spec"}
+
+
+async def _openapi_forward(
+    per_server_credential: str | None, authorization: str | None
+) -> tuple[Mapping[str, str] | None, Mapping[str, str] | None]:
+    return await MCPServerManager().resolve_openapi_upstream_auth(
+        mcp_server=MCPServer.model_validate(_OPENAPI_SERVER),
+        oauth2_headers=None,
+        raw_headers=None,
+        mcp_auth_header=per_server_credential,
+        user_api_key_auth=None,
+        forwarded_headers=None if authorization is None else {"Authorization": authorization},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+async def test_an_openapi_server_forwards_a_per_server_token_meeting_its_claims() -> None:
+    assert await _openapi_forward(_bearer(_token({"scp": "Billing.Read"})), None) == (None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    ("per_server_credential", "authorization"),
+    [
+        (_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), None),
+        (None, _bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"}))),
+        (_bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})), _bearer(_token({"scp": "Billing.Read"}))),
+    ],
+    ids=["per-server-header", "authorization", "per-server-header-wins"],
+)
+async def test_an_openapi_server_refuses_a_forwarded_token_missing_its_claims(
+    per_server_credential: str | None, authorization: str | None
+) -> None:
+    with pytest.raises(HTTPException) as refused:
+        await _openapi_forward(per_server_credential, authorization)
+
+    assert (refused.value.status_code, refused.value.headers["WWW-Authenticate"]) == (401, _INVALID)
+
+
+async def _from_config(manager_factory: type[MCPServerManager]) -> MCPServer:
+    manager: Final = manager_factory()
+    await manager.load_servers_from_config({"billing": {**_SERVER, **_CHECKED}})
+    return next(iter(manager.config_mcp_servers.values()))
+
+
+async def _from_stored_row(manager_factory: type[MCPServerManager]) -> MCPServer:
+    return await manager_factory().build_mcp_server_from_table(
+        LiteLLM_MCPServerTable(server_id="billing", alias="billing", **_SERVER, **_CHECKED)
+    )
+
+
+async def _from_listed_row(manager_factory: type[MCPServerManager]) -> MCPServer:
+    manager: Final = manager_factory()
+    listed: Final = manager.build_mcp_server_table(await _from_config(manager_factory))
+    return await manager.build_mcp_server_from_table(listed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_idp")
+@pytest.mark.parametrize(
+    "load", [_from_config, _from_stored_row, _from_listed_row], ids=["config-yaml", "stored-row", "listed-row"]
+)
+async def test_configured_claims_survive_loading_the_server(
+    load: Callable[[type[MCPServerManager]], Awaitable[MCPServer]],
+    config_only_mcp_manager_factory: type[MCPServerManager],
+) -> None:
+    server: Final = await load(config_only_mcp_manager_factory)
+
+    accepted: Final = _bearer(_token({"scp": "Billing.Read"}))
+    assert await _forward_to(server, accepted) == accepted
+    with pytest.raises(HTTPException) as refused:
+        await _forward_to(server, _bearer(_token({"aud": "api://other-mcp", "scp": "Billing.Read"})))
+    assert refused.value.status_code == 401

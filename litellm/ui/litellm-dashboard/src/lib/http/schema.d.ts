@@ -38636,6 +38636,8 @@ export interface components {
          * @description Represents a LiteLLM_MCPServerTable record
          */
         LiteLLM_MCPServerTable: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -38742,6 +38744,8 @@ export interface components {
             } | null;
             /** Registration Url */
             registration_url?: string | null;
+            /** Required Scopes */
+            required_scopes?: string[];
             /** Review Notes */
             review_notes?: string | null;
             /** Reviewed At */
@@ -43207,6 +43211,8 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -43290,6 +43296,8 @@ export interface components {
             per_server_oauth_discovery: boolean;
             /** Registration Url */
             registration_url?: string | null;
+            /** Required Scopes */
+            required_scopes?: string[];
             /** Rpm */
             rpm?: number | null;
             /** Server Id */
@@ -54483,6 +54491,8 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
+            /** Accepted Audiences */
+            accepted_audiences?: string[];
             /** Alias */
             alias?: string | null;
             /**
@@ -54567,6 +54577,8 @@ export interface components {
             preserve_explicit_oauth_settings: boolean;
             /** Registration Url */
             registration_url?: string | null;
+            /** Required Scopes */
+            required_scopes?: string[];
             /** Rpm */
             rpm?: number | null;
             /** Server Id */

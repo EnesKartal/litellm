@@ -192,6 +192,7 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
     record_mcp_guardrail_evaluations as _record_mcp_guardrail_evaluations,
 )
 from litellm.proxy.mcp_server.upstream import (
+    check_forwarded_token,
     passthrough_token_from_mcp_auth_header,
     prepare_upstream_client,
     resolve_upstream_auth,
@@ -443,6 +444,8 @@ class MCPServerConfig(TypedDict, total=False):
     token_endpoint_auth_method: MCPTokenEndpointAuthMethod
     scopes: str | Sequence[str]
     dcr_bridge: object
+    accepted_audiences: ReadOnly[_StringList]
+    required_scopes: ReadOnly[_StringList]
     per_server_oauth_discovery: ReadOnly[object]
     extra_headers: _StringList
     allowed_tools: _StringList
@@ -3031,6 +3034,8 @@ class MCPServerManager:
                 delegate_auth_to_upstream=bool(server_config.get("delegate_auth_to_upstream", False)),
                 oauth_passthrough=bool(server_config.get("oauth_passthrough", False)),
                 dcr_bridge=config_dcr_bridge,
+                accepted_audiences=server_config.get("accepted_audiences") or (),
+                required_scopes=server_config.get("required_scopes") or (),
                 per_server_oauth_discovery=config_per_server_oauth_discovery,
                 # AWS SigV4 fields
                 aws_access_key_id=server_config.get("aws_access_key_id", None),
@@ -3603,6 +3608,8 @@ class MCPServerManager:
             delegate_auth_to_upstream=bool(getattr(mcp_server, "delegate_auth_to_upstream", False)),
             oauth_passthrough=bool(getattr(mcp_server, "oauth_passthrough", False)),
             dcr_bridge=getattr(mcp_server, "dcr_bridge", None),
+            accepted_audiences=mcp_server.accepted_audiences,
+            required_scopes=mcp_server.required_scopes,
             per_server_oauth_discovery=bool(getattr(mcp_server, "per_server_oauth_discovery", False)),
             created_at=getattr(mcp_server, "created_at", None),
             updated_at=getattr(mcp_server, "updated_at", None),
@@ -7390,6 +7397,11 @@ class MCPServerManager:
         """
         spec: Final = to_server_spec(mcp_server)
         if spec is None:
+            await check_forwarded_token(
+                mcp_server,
+                passthrough_token_from_mcp_auth_header(mcp_auth_header)
+                or take_forwarded_authorization(forwarded_headers)[0],
+            )
             if oauth2_headers:
                 return None, forwarded_headers
             stored_headers = await self._resolve_oauth2_headers_for_tool_call(mcp_server, None, user_api_key_auth)
@@ -8222,6 +8234,8 @@ class MCPServerManager:
             delegate_auth_to_upstream=server.delegate_auth_to_upstream,
             oauth_passthrough=getattr(server, "oauth_passthrough", False),
             dcr_bridge=server.dcr_bridge,
+            accepted_audiences=server.accepted_audiences,
+            required_scopes=server.required_scopes,
             per_server_oauth_discovery=server.per_server_oauth_discovery,
             is_byok=server.is_byok,
             byok_description=server.byok_description,
