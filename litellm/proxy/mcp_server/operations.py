@@ -2733,7 +2733,7 @@ async def _relay_guarded_url_elicitation(
     guardrail_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object],
     start_time: datetime,
-    server_guardrails: tuple[str, ...] = (),
+    server_guardrails: tuple[str, ...],
 ) -> CallToolResult | InputRequiredResult:
     elicitation_error: Final = await _result_or_url_elicitation(execution)
     if not isinstance(elicitation_error, MCPError):
@@ -2791,7 +2791,7 @@ def _guarded_progress_callback(
     original_auth: UserAPIKeyAuth | None,
     guardrail_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object],
-    server_guardrails: tuple[str, ...] = (),
+    server_guardrails: tuple[str, ...],
 ) -> ProgressCallback | None:
     if callback is None:
         return None
@@ -2825,7 +2825,7 @@ async def _run_post_mcp_call_guardrails(
     original_auth: UserAPIKeyAuth | None,
     guardrail_auth: UserAPIKeyAuth | None,
     request_data: Mapping[str, object],
-    server_guardrails: tuple[str, ...] = (),
+    server_guardrails: tuple[str, ...],
 ) -> CallToolResult:
     """Run ``post_mcp_call`` guardrails over an executed tool result.
 
@@ -2846,9 +2846,10 @@ async def _run_post_mcp_call_guardrails(
     post_auth: Final = guardrail_auth if guardrail_auth is not None else original_auth
     if post_auth is original_auth:
         request_data_for_hook: Final = (
-            litellm_logging_obj.model_call_details if litellm_logging_obj is not None else dict(request_data)
+            litellm_logging_obj.model_call_details
+            if litellm_logging_obj is not None
+            else {**request_data, MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails)}
         )
-        request_data_for_hook[MCP_SERVER_GUARDRAILS_KEY] = list(server_guardrails)
         return await proxy_logging_obj.post_mcp_call_hook(
             response=result,
             request_data=request_data_for_hook,

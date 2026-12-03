@@ -32,8 +32,11 @@ from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
     PanwPrismaAirsHandler,
     initialize_guardrail,
 )
+from litellm.proxy.mcp_server.tool_catalog_guard import unresolved_guardrails_reason
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
+from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import (
     ChatCompletionCustomToolCallPayload,
     ChatCompletionMessageCustomToolCall,
@@ -2093,11 +2096,29 @@ class TestPanwAirsShouldRunGuardrail:
         ],
     )
     def test_server_listed_guardrail_maps_its_mode_onto_mcp_events_like_default_on(
-        self, event_hook: str, listed: list[str], query_event: GuardrailEventHooks, expected: bool
+        self, event_hook: str, listed: Sequence[str], query_event: GuardrailEventHooks, expected: bool
     ) -> None:
         handler: Final = make_handler(default_on=False, event_hook=event_hook)
-        data: Final = _simple_data(**{MCP_SERVER_GUARDRAILS_KEY: listed})
+        data: Final = _simple_data(**{MCP_SERVER_GUARDRAILS_KEY: list(listed)})
         assert handler.should_run_guardrail(data, query_event) is expected
+
+    @pytest.mark.parametrize(
+        ("event_hook", "refused"),
+        [("pre_call", False), ("during_call", False), ("post_call", True)],
+        ids=["pre_call_mode_serves", "during_call_mode_serves", "post_call_mode_refuses"],
+    )
+    def test_server_listing_counts_a_mode_mapped_onto_mcp_events_as_runnable(
+        self, monkeypatch: pytest.MonkeyPatch, event_hook: str, refused: bool
+    ) -> None:
+        monkeypatch.setattr(litellm, "callbacks", [make_handler(default_on=False, event_hook=event_hook)])
+        server: Final = MCPServer(
+            server_id="tickets-id",
+            name="tickets",
+            url="https://example.com/mcp",
+            transport=MCPTransport.http,
+            guardrails=("test_panw_airs",),
+        )
+        assert (unresolved_guardrails_reason(server) is not None) is refused
 
 
 class TestPanwAirsPostMcpCall:

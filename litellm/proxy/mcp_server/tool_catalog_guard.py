@@ -12,8 +12,11 @@ from mcp.types import Tool as MCPTool
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_guardrail import (
+    MCP_SERVER_GUARDRAILS_KEY,
+    CustomGuardrail,
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
 )
 from litellm.proxy.mcp_server.utils import logging_safe_mcp_headers, strip_known_server_prefix
@@ -155,6 +158,25 @@ def _pinned_tool(tool: MCPTool, pinned: PinnedMCPTool) -> MCPTool:
     return _with_served_entry(tool, entry)
 
 
+# interface-ok: shared by the tools/list scan, the call-time refusal and the config-load warning
+def unresolved_guardrails_reason(server: MCPServer) -> str | None:
+    """Why a server's tools can't be served: a guardrail it lists is not loaded or never runs on MCP calls."""
+    if not server.guardrails:
+        return None
+    runnable: Final = frozenset(
+        callback.guardrail_name
+        for callback in litellm.logging_callback_manager.get_custom_loggers_for_type(callback_type=CustomGuardrail)
+        if isinstance(callback, CustomGuardrail) and callback.runs_on_mcp_events()
+    )
+    unresolved: Final = tuple(name for name in server.guardrails if name not in runnable)
+    if not unresolved:
+        return None
+    return (
+        f"MCP server {server.name} lists guardrails that are not loaded or do not run on MCP calls: "
+        f"{', '.join(unresolved)}"
+    )
+
+
 async def scan_tool_descriptions(
     tools: Sequence[MCPTool],
     server: MCPServer,
@@ -165,6 +187,11 @@ async def scan_tool_descriptions(
     guardrail_context: Mapping[str, object] | None = None,
     litellm_logging_obj: LiteLLMLoggingObj | None = None,
 ) -> ToolDescriptionScan:
+    unresolved_reason: Final = unresolved_guardrails_reason(server)
+    if unresolved_reason is not None:
+        return ToolDescriptionScan(
+            served=(), blocked=tuple(BlockedTool(name=tool.name, reason=unresolved_reason) for tool in tools)
+        )
     batches: Final = tuple(
         [
             await asyncio.gather(
@@ -245,6 +272,7 @@ async def _guarded_catalog_entry(
             proxy_logging_obj._convert_mcp_to_llm_format(request_obj, kwargs)  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the tool-call path builds its guardrail payload through this same untyped helper
         ),
         **({"litellm_logging_obj": litellm_logging_obj} if litellm_logging_obj is not None else {}),
+        MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ()),
     }
     try:
         return _OPTIONAL_GUARDED.validate_python(

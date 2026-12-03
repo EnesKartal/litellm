@@ -330,9 +330,14 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         compat: Final = self._MCP_COMPAT_MAP.get(event_type)
         if compat is None:
             return False
-        if self._attached_to_mcp_server(data, event_type) and self._event_hook_is_event_type(compat):
-            return self.stream_scope_allows(data, compat)
+        if self._attached_to_mcp_server(data, event_type):
+            return self._runs_on_event(data, compat)
         return super().should_run_guardrail(data, compat)
+
+    def runs_on_mcp_events(self) -> bool:
+        return super().runs_on_mcp_events() or any(
+            self._event_hook_is_event_type(base_hook) for base_hook in self._MCP_COMPAT_MAP.values()
+        )
 
     def _extract_text_from_messages(self, messages: Sequence[Mapping[str, object]]) -> str:
         """Extract text content from messages array."""

@@ -1709,6 +1709,7 @@ async def test_url_elicitation_output_guardrail_rewrites_only_message_strings_an
             guardrail_auth=None,
             request_data={},
             start_time=datetime(2026, 1, 1),
+            server_guardrails=(),
         )
     assert "consent for a" not in "".join(traceback.format_exception(raised.value))
     assert raised.value.error.model_dump(exclude_none=True) == {

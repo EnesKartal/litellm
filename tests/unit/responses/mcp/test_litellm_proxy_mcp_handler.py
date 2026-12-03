@@ -400,8 +400,8 @@ async def test_execute_tool_calls_keeps_tool_name_when_equal_to_server(monkeypat
 
 @pytest.mark.asyncio
 async def test_execute_tool_calls_strips_prefix_when_alias_differs_from_server_name(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     call_tool_mock = _setup_mcp_call_environment(monkeypatch)
     fake_server = types.SimpleNamespace(
         alias="my_deepwiki",
@@ -436,7 +436,7 @@ async def test_execute_tool_calls_strips_prefix_when_alias_differs_from_server_n
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_calls_reverse_maps_display_name(monkeypatch):
+async def test_execute_tool_calls_reverse_maps_display_name(monkeypatch: pytest.MonkeyPatch) -> None:
     call_tool_mock = _setup_mcp_call_environment(monkeypatch)
     colliding_server = types.SimpleNamespace(
         alias=None,

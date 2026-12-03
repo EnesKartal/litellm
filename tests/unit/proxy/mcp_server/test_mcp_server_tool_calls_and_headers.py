@@ -11110,12 +11110,14 @@ class TestOboPreflightScopedToAllowedServers:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("listed", "expected"), [(["scoped-guardrail"], ["scoped-guardrail"]), (None, [])])
-async def test_call_mcp_tool_hands_server_guardrails_to_post_mcp_call_hook(listed, expected):
+@pytest.mark.parametrize(("listed", "expected"), [(("scoped-guardrail",), ["scoped-guardrail"]), (None, [])])
+async def test_call_mcp_tool_hands_server_guardrails_to_post_mcp_call_hook(
+    listed: tuple[str, ...] | None, expected: Sequence[str]
+) -> None:
     from litellm.proxy.mcp_server.server import call_mcp_tool
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
-    server = MCPServer(
+    server: Final = MCPServer(
         server_id="tickets-id",
         name="tickets",
         alias="tickets",
@@ -11125,7 +11127,7 @@ async def test_call_mcp_tool_hands_server_guardrails_to_post_mcp_call_hook(liste
         mcp_info={"server_name": "tickets"},
         guardrails=listed,
     )
-    proxy_logging_mock = _mock_mcp_proxy_logging()
+    proxy_logging_mock: Final = _mock_mcp_proxy_logging()
 
     with _managed_tool_returning(server, _call_tool_result(False, "ok"), proxy_logging_mock):
         await call_mcp_tool(
@@ -11135,11 +11137,13 @@ async def test_call_mcp_tool_hands_server_guardrails_to_post_mcp_call_hook(liste
             litellm_logging_obj=_mock_mcp_logging_obj(),
         )
 
-    assert proxy_logging_mock.post_mcp_call_hook.await_args.kwargs["request_data"][MCP_SERVER_GUARDRAILS_KEY] == expected
+    assert (
+        proxy_logging_mock.post_mcp_call_hook.await_args.kwargs["request_data"][MCP_SERVER_GUARDRAILS_KEY] == expected
+    )
 
 
 @pytest.mark.asyncio
-async def test_post_mcp_call_guardrails_return_the_rewritten_result():
+async def test_post_mcp_call_guardrails_return_the_rewritten_result() -> None:
     """The result a post_mcp_call guardrail rewrote must be what the caller sends back."""
     from litellm.proxy.mcp_server.server import (
         _run_post_mcp_call_guardrails,
@@ -11159,6 +11163,7 @@ async def test_post_mcp_call_guardrails_return_the_rewritten_result():
             original_auth=auth,
             guardrail_auth=auth,
             request_data={},
+            server_guardrails=(),
         )
 
     assert returned is masked_result
@@ -11168,7 +11173,7 @@ async def test_post_mcp_call_guardrails_return_the_rewritten_result():
 
 
 @pytest.mark.asyncio
-async def test_post_mcp_call_guardrails_run_without_a_logging_object():
+async def test_post_mcp_call_guardrails_run_without_a_logging_object() -> None:
     """Enforcement must not depend on logging being configured.
 
     A tool call dispatched without a litellm_logging_obj (tool search, and any
@@ -11192,6 +11197,7 @@ async def test_post_mcp_call_guardrails_run_without_a_logging_object():
             original_auth=auth,
             guardrail_auth=auth,
             request_data={"name": "fetch_record"},
+            server_guardrails=(),
         )
 
     assert returned is masked_result
@@ -11203,7 +11209,7 @@ async def test_post_mcp_call_guardrails_run_without_a_logging_object():
 
 
 @pytest.mark.asyncio
-async def test_post_mcp_call_guardrails_propagate_a_block():
+async def test_post_mcp_call_guardrails_propagate_a_block() -> None:
     """A post_mcp_call guardrail rejection must propagate instead of returning the result."""
     from litellm.exceptions import BlockedPiiEntityError
     from litellm.proxy.mcp_server.server import (
@@ -11223,6 +11229,7 @@ async def test_post_mcp_call_guardrails_propagate_a_block():
                 original_auth=None,
                 guardrail_auth=None,
                 request_data={},
+                server_guardrails=(),
             )
 
 
@@ -11260,6 +11267,7 @@ async def test_post_mcp_call_guardrails_preserve_and_deduplicate_mapping_entries
             original_auth=original_auth,
             guardrail_auth=guardrail_auth,
             request_data={"metadata": {"guardrails": [{"request-guardrail": {"request": True}}]}},
+            server_guardrails=(),
         )
 
     request_data: Final = proxy_logging_mock.post_mcp_call_hook.await_args.kwargs["request_data"]
@@ -12534,7 +12542,9 @@ async def test_stateful_cancellation_does_not_wait_for_call_or_change_its_auth(p
 @pytest.mark.parametrize("action", ["MASK", "BLOCK"])
 @pytest.mark.parametrize("message", [None, "", "halfway"])
 @pytest.mark.parametrize("selected", [False, True])
-async def test_progress_text_obeys_request_output_guardrails(monkeypatch, action, message, selected):
+async def test_progress_text_obeys_request_output_guardrails(
+    monkeypatch: pytest.MonkeyPatch, action: str, message: str | None, selected: bool
+) -> None:
     import litellm
     from litellm.caching.caching import DualCache
     from litellm.proxy import proxy_server
@@ -12560,6 +12570,7 @@ async def test_progress_text_obeys_request_output_guardrails(monkeypatch, action
         caller,
         caller,
         {"metadata": {"guardrails": ["progress-policy"] if selected else []}},
+        server_guardrails=(),
     )
     assert callback is not None
     await callback(0, None, message)
@@ -12568,13 +12579,15 @@ async def test_progress_text_obeys_request_output_guardrails(monkeypatch, action
 
 
 @pytest.mark.asyncio
-async def test_progress_callback_preserves_absence_and_cancellation():
+async def test_progress_callback_preserves_absence_and_cancellation() -> None:
     import asyncio
 
     from litellm.proxy.mcp_server.operations import _guarded_progress_callback
 
-    assert _guarded_progress_callback(None, None, None, None, {}) is None
-    callback = _guarded_progress_callback(AsyncMock(side_effect=asyncio.CancelledError), None, None, None, {})
+    assert _guarded_progress_callback(None, None, None, None, {}, server_guardrails=()) is None
+    callback: Final = _guarded_progress_callback(
+        AsyncMock(side_effect=asyncio.CancelledError), None, None, None, {}, server_guardrails=()
+    )
     assert callback is not None
     with pytest.raises(asyncio.CancelledError):
         await callback(0, 0, None)
