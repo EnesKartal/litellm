@@ -185,9 +185,8 @@ def _metadata_object(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _stored_record(rows: Sequence[Mapping[str, object]]) -> object:
-    stored: Final = rows[0].get("record") if rows else None
-    return _metadata_object(stored) if isinstance(stored, str) else stored
+def _stored_record(rows: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
+    return _metadata_object(rows[0].get("record")) if rows else None
 
 
 async def preserve_reset_record(
